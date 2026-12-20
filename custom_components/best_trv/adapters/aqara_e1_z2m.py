@@ -109,6 +109,27 @@ class AqaraE1Z2MAdapter:
         # AQARA_E1_FEED_STEP for why that attribute is misleading here.
         return AQARA_E1_FEED_STEP
 
+    @property
+    def reported_setpoint(self) -> float | None:
+        state = self._hass.states.get(self.climate_entity_id)
+        if state is None:
+            return None
+        try:
+            return float(state.attributes.get("temperature"))
+        except (TypeError, ValueError):
+            return None
+
+    @property
+    def reported_enabled(self) -> bool | None:
+        state = self._hass.states.get(self.climate_entity_id)
+        if state is None:
+            return None
+        if state.state == HVACMode.HEAT:
+            return True
+        if state.state == HVACMode.OFF:
+            return False
+        return None
+
     async def async_ensure_external_sensor_selected(self) -> None:
         """Make sure the TRV is reading `sensor: external`, not its own probe."""
         state = self._hass.states.get(self._select_entity_id)

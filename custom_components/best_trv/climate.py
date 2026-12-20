@@ -67,6 +67,7 @@ from .const import (
     DOMAIN,
     MAX_SCHEDULE_SLOTS_PER_DAY,
     SCHEDULE_SOURCE_TEMPLATE,
+    SETPOINT_SYNC_TOLERANCE,
     UPDATE_TICK_SECONDS,
 )
 from .controller import (
@@ -605,12 +606,15 @@ class BestTRV(ClimateEntity, RestoreEntity):
         """Push our target_temperature to every adapter's own TRV setpoint.
 
         Safe to call unconditionally on every tick, not just reactively on
-        a target-temperature change: `CommandQueue` only lets a genuinely
-        new value through immediately, or a previously-failed one once its
+        a target-temperature change: nothing is sent when the TRV already
+        reports this setpoint, and `CommandQueue` only lets a genuinely new
+        value through immediately, or a previously-failed one once its
         backoff has elapsed - a repeat of an already-applied value is a
-        cheap no-op. That's what gives a failed setpoint sync (previously
-        unretried until the user happened to change the temperature again)
-        an actual periodic retry.
+        no-op. That's what gives a failed setpoint sync an actual periodic
+        retry without re-sending the same value to the TRV every 30 seconds.
+        If the TRV later reports a different setpoint (changed on the device
+        itself, or lost after a reboot), that is sent again, paced by the
+        same backoff.
         """
         if self._attr_target_temperature is None:
             return
@@ -619,7 +623,13 @@ class BestTRV(ClimateEntity, RestoreEntity):
             if not adapter.available:
                 continue
             key = (climate_entity_id, "setpoint")
-            if not self._command_queue.should_attempt(key, target):
+            reported = adapter.reported_setpoint
+            if reported is not None and abs(reported - target) <= SETPOINT_SYNC_TOLERANCE:
+                self._command_queue.mark_applied(key, target)
+                continue
+            if not self._command_queue.should_attempt(
+                key, target, drifted=reported is not None
+            ):
                 continue
             self._command_queue.mark_attempted(key)
             if await adapter.async_set_setpoint(target):
@@ -662,7 +672,13 @@ class BestTRV(ClimateEntity, RestoreEntity):
             if not adapter.available:
                 continue
             key = (climate_entity_id, "enabled")
-            if not self._command_queue.should_attempt(key, enabled):
+            reported = adapter.reported_enabled
+            if reported is not None and reported == enabled:
+                self._command_queue.mark_applied(key, enabled)
+                continue
+            if not self._command_queue.should_attempt(
+                key, enabled, drifted=reported is not None
+            ):
                 continue
             self._command_queue.mark_attempted(key)
             if await adapter.async_set_enabled(enabled):
@@ -801,7 +817,11 @@ class BestTRV(ClimateEntity, RestoreEntity):
                 # composing both means a failing push doesn't get hammered
                 # every tick, but also doesn't just silently stop retrying.
                 key = (climate_entity_id, "feed_temperature")
-                if self._command_queue.should_attempt(key, feed_value):
+                # force: should_push above already decided this is a moment
+                # to send (a real change, or the periodic refresh that keeps
+                # the TRV on its external sensor), so a repeat of the last
+                # value is wanted here, unlike for setpoint/enabled.
+                if self._command_queue.should_attempt(key, feed_value, force=True):
                     self._command_queue.mark_attempted(key)
                     if await adapter.async_push_feed_temperature(feed_value):
                         self._command_queue.mark_succeeded(key)

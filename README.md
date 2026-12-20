@@ -283,6 +283,17 @@ only that day. A deliberate v1 simplification, not a technical limit.
   write there could crash entity setup instead of just being retried.
   `commands_pending` in the entity's attributes shows how many commands
   are currently backing off.
+- **A command that went through is not sent again.** The setpoint and the
+  on/off state are compared with what the TRV itself reports: when it
+  already holds the value, nothing is sent (the control loop runs every 30
+  seconds, and re-sending an identical command each time only floods
+  Zigbee2MQTT - and a TRV that is already in the requested mode may never
+  answer, which used to look like a failure). If the TRV later reports
+  something else (changed on the device, or reset after a reboot) the value
+  is sent again, with the same backoff as a failure, and the backoff starts
+  over once the TRV agrees. The feed temperature is the exception: its
+  periodic refresh deliberately repeats the same value (see the forced
+  refresh interval under Tuning).
 - **A config-entry reload doesn't re-push an unchanged feed temperature.**
   Editing the schedule (from the card) or saving Tuning both go through
   `hass.config_entries.async_update_entry`, which tears the entity down

@@ -418,15 +418,124 @@ def test_command_queue_new_value_resets_and_allows_immediate_attempt():
     assert queue.should_attempt("k", 22.0, now=5)
 
 
-def test_command_queue_mark_succeeded_clears_pending_state():
+def test_command_queue_success_is_remembered_so_a_repeat_sends_nothing():
     queue = CommandQueue()
     queue.should_attempt("k", 21.0, now=0)
     queue.mark_attempted("k", now=0)
     assert queue.pending_count() == 1
     queue.mark_succeeded("k")
+    assert queue.pending_count() == 0  # nothing is waiting any more
+    # The same value on every later tick (the control loop runs every 30s)
+    # must not go out again - this was the bug: the success was forgotten, so
+    # each tick looked like a brand-new command.
+    for tick in range(1, 40):
+        assert not queue.should_attempt("k", 21.0, now=tick * 30)
+
+
+def test_command_queue_new_value_after_success_is_sent_immediately():
+    queue = CommandQueue()
+    queue.should_attempt("k", 21.0, now=0)
+    queue.mark_attempted("k", now=0)
+    queue.mark_succeeded("k")
+    assert queue.should_attempt("k", 22.0, now=1)
+    # ... and going back to the earlier value is a change too.
+    queue.mark_attempted("k", now=1)
+    queue.mark_succeeded("k")
+    assert queue.should_attempt("k", 21.0, now=2)
+
+
+def test_command_queue_failed_then_succeeded_stops_repeating():
+    queue = CommandQueue()
+    queue.should_attempt("k", 21.0, now=0)
+    queue.mark_attempted("k", now=0)  # fails
+    assert not queue.should_attempt("k", 21.0, now=10)
+    assert queue.should_attempt("k", 21.0, now=31)  # backoff over: retry
+    queue.mark_attempted("k", now=31)
+    queue.mark_succeeded("k")  # the retry went through
+    assert not queue.should_attempt("k", 21.0, now=62)
     assert queue.pending_count() == 0
-    # With no pending state left, the same value again counts as fresh.
-    assert queue.should_attempt("k", 21.0, now=1)
+
+
+def test_command_queue_force_repeats_an_applied_value_without_pacing():
+    # The feed temperature's periodic refresh: same value, wanted anyway.
+    queue = CommandQueue()
+    queue.should_attempt("k", 21.0, now=0)
+    queue.mark_attempted("k", now=0)
+    queue.mark_succeeded("k")
+    assert queue.should_attempt("k", 21.0, now=1, force=True)
+    queue.mark_attempted("k", now=1)
+    queue.mark_succeeded("k")
+    assert queue.should_attempt("k", 21.0, now=2, force=True)
+
+
+def test_command_queue_forced_repeat_that_fails_is_paced_like_any_failure():
+    queue = CommandQueue()
+    queue.should_attempt("k", 21.0, now=0)
+    queue.mark_attempted("k", now=0)
+    queue.mark_succeeded("k")
+    assert queue.should_attempt("k", 21.0, now=100, force=True)
+    queue.mark_attempted("k", now=100)  # this one fails
+    assert not queue.should_attempt("k", 21.0, now=110, force=True)
+    assert queue.should_attempt("k", 21.0, now=131, force=True)
+
+
+def test_command_queue_drift_resends_but_is_paced_by_the_backoff():
+    queue = CommandQueue(backoff_seconds=(30.0, 60.0, 120.0))
+    queue.should_attempt("k", 21.0, now=0)
+    queue.mark_attempted("k", now=0)
+    queue.mark_succeeded("k")
+    # The device reports another value (changed on the TRV itself).
+    assert not queue.should_attempt("k", 21.0, now=10, drifted=True)  # too soon
+    assert queue.should_attempt("k", 21.0, now=30, drifted=True)
+    queue.mark_attempted("k", now=30)
+    queue.mark_succeeded("k")
+    # It still disagrees: the next try waits longer, then longer again.
+    assert not queue.should_attempt("k", 21.0, now=89, drifted=True)
+    assert queue.should_attempt("k", 21.0, now=90, drifted=True)
+    queue.mark_attempted("k", now=90)
+    queue.mark_succeeded("k")
+    assert not queue.should_attempt("k", 21.0, now=209, drifted=True)
+    assert queue.should_attempt("k", 21.0, now=210, drifted=True)
+
+
+def test_command_queue_pacing_starts_over_once_the_device_agrees_again():
+    queue = CommandQueue(backoff_seconds=(30.0, 60.0, 120.0))
+    queue.should_attempt("k", 21.0, now=0)
+    queue.mark_attempted("k", now=0)
+    queue.mark_succeeded("k")
+    for t in (30, 90):  # two drift re-sends grow the backoff to 120s
+        assert queue.should_attempt("k", 21.0, now=t, drifted=True)
+        queue.mark_attempted("k", now=t)
+        queue.mark_succeeded("k")
+    # The device now agrees.
+    assert not queue.should_attempt("k", 21.0, now=300, drifted=False)
+    # Much later it drifts again: paced from the first step, not the last.
+    assert queue.should_attempt("k", 21.0, now=10_000, drifted=True)
+    queue.mark_attempted("k", now=10_000)
+    queue.mark_succeeded("k")
+    assert not queue.should_attempt("k", 21.0, now=10_029, drifted=True)
+    assert queue.should_attempt("k", 21.0, now=10_030, drifted=True)
+
+
+def test_command_queue_mark_applied_records_a_value_the_device_already_holds():
+    queue = CommandQueue()
+    queue.mark_applied("k", 21.0)
+    assert not queue.should_attempt("k", 21.0, now=0)
+    assert queue.pending_count() == 0
+    # A different wish is still sent right away.
+    assert queue.should_attempt("k", 22.0, now=1)
+
+
+def test_command_queue_mark_applied_settles_a_command_that_was_failing():
+    # e.g. "set heat" on a TRV that is already in heat never gets an answer.
+    queue = CommandQueue()
+    queue.should_attempt("k", True, now=0)
+    queue.mark_attempted("k", now=0)
+    queue.mark_attempted("k", now=31)
+    assert queue.pending_count() == 1
+    queue.mark_applied("k", True)
+    assert queue.pending_count() == 0
+    assert not queue.should_attempt("k", True, now=400)
 
 
 def test_command_queue_tracks_multiple_keys_independently():

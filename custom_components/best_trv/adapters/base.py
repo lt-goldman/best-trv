@@ -35,6 +35,21 @@ class TRVAdapter(ABC):
         default (see const.AQARA_E1_FEED_STEP).
         """
 
+    @property
+    def reported_setpoint(self) -> float | None:
+        """The setpoint the TRV itself currently reports, or None if unknown.
+
+        Lets the caller see that the device already holds our value (nothing
+        to send) or no longer does (send again). None means "cannot tell":
+        the caller then relies on what it last sent successfully.
+        """
+        return None
+
+    @property
+    def reported_enabled(self) -> bool | None:
+        """Whether the TRV itself currently reports being on, or None if unknown."""
+        return None
+
     @abstractmethod
     async def async_set_enabled(self, enabled: bool) -> bool:
         """Turn the TRV's own control loop on/off.

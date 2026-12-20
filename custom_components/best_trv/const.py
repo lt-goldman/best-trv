@@ -131,6 +131,11 @@ DEFAULT_FEED_MAX = 55.0
 # (Zigbee2MQTT itself transmits hundredths).
 AQARA_E1_FEED_STEP = 0.1
 
+# How far a TRV's reported setpoint may sit from ours before it counts as
+# changed. The TRV works in steps of 0.5, so a schedule value such as 20.3
+# comes back as 20.5; that is the device rounding, not a change to correct.
+SETPOINT_SYNC_TOLERANCE = 0.25
+
 DEFAULT_SCHEDULE_ENABLED = False
 # A day's slots grow one at a time via the "add another slot" toggle in the
 # options flow - this is just a safety cap on the loop, not a fixed count

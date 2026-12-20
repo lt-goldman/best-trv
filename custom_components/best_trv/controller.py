@@ -344,6 +344,10 @@ class _PendingCommand:
     value: Any
     attempts: int = 0
     next_retry_at: float = 0.0
+    # True once this exact value was sent successfully (or the device was seen
+    # holding it already). The entry is kept, not dropped: forgetting it made
+    # every later tick look like a brand-new command.
+    succeeded: bool = False
 
 
 class CommandQueue:
@@ -352,7 +356,9 @@ class CommandQueue:
     Sends nothing itself - the caller still owns the actual service call.
     This only tracks, per command key, whether the desired value has
     changed since the last successful send, or whether a previous failed
-    attempt's backoff has elapsed.
+    attempt's backoff has elapsed. A value that was sent successfully is
+    remembered: asking again for the same value is a no-op unless the caller
+    says the device no longer agrees (`drifted`) or insists (`force`).
 
     Exists because Zigbee/Z2M writes can fail transiently (a confirmed,
     real failure mode on this project - see adapters/aqara_e1_z2m.py), and
@@ -373,19 +379,52 @@ class CommandQueue:
         self._backoff_seconds = backoff_seconds
         self._pending: dict[Hashable, _PendingCommand] = {}
 
-    def should_attempt(self, key: Hashable, value: Any, *, now: float | None = None) -> bool:
+    def should_attempt(
+        self,
+        key: Hashable,
+        value: Any,
+        *,
+        now: float | None = None,
+        force: bool = False,
+        drifted: bool = False,
+    ) -> bool:
         """Whether `key` is worth attempting with `value` right now.
 
         Always true the first time a value is seen, or whenever it changes
         from what was last pending/attempted - a genuinely new desired
-        value is never held back by an older value's backoff. Otherwise
-        true only once the backoff for the current value has elapsed.
+        value is never held back by an older value's backoff.
+
+        A value that already succeeded is not sent again, except:
+
+        - `force`: the caller has its own reason to repeat it (the feed
+          temperature's periodic refresh) and wants no pacing at all.
+        - `drifted`: the device reports something other than `value`
+          (changed on the TRV itself, rebooted, lost the command). That
+          re-sends, but paced by the same backoff as a failure - a device
+          that keeps disagreeing is not hammered every tick. Once the
+          device agrees again, the pacing starts over.
+
+        A value still waiting for its first success is retried only once
+        its backoff has elapsed.
         """
         now = time.monotonic() if now is None else now
         pending = self._pending.get(key)
         if pending is None or pending.value != value:
             self._pending[key] = _PendingCommand(value=value)
             return True
+        if pending.succeeded:
+            if force:
+                pending.succeeded = False
+                pending.attempts = 0
+                pending.next_retry_at = 0.0
+                return True
+            if drifted:
+                if now < pending.next_retry_at:
+                    return False
+                pending.succeeded = False
+                return True
+            pending.attempts = 0  # the device agrees: start the pacing over
+            return False
         return now >= pending.next_retry_at
 
     def mark_attempted(self, key: Hashable, *, now: float | None = None) -> None:
@@ -400,9 +439,24 @@ class CommandQueue:
         pending.next_retry_at = now + self._backoff_seconds[step]
 
     def mark_succeeded(self, key: Hashable) -> None:
-        """Clear `key`'s pending state after a confirmed successful send."""
-        self._pending.pop(key, None)
+        """Remember that `key`'s current value went through.
+
+        The value stays on record, so asking for it again is a no-op (see
+        `should_attempt`).
+        """
+        pending = self._pending.get(key)
+        if pending is not None:
+            pending.succeeded = True
+
+    def mark_applied(self, key: Hashable, value: Any) -> None:
+        """The device already holds `value`: record it as done without sending.
+
+        Also settles a command that kept failing only because the device
+        never answers a request that changes nothing (a TRV that is already
+        in the requested mode).
+        """
+        self._pending[key] = _PendingCommand(value=value, succeeded=True)
 
     def pending_count(self) -> int:
         """Number of command keys currently awaiting a successful attempt."""
-        return len(self._pending)
+        return sum(1 for pending in self._pending.values() if not pending.succeeded)
