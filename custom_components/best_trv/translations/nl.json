@@ -68,13 +68,14 @@
           "cool_max_temp": "Maximale setpoint koelen",
           "cool_step": "Stapgrootte koelen",
           "min_delta": "Minimale wijziging voordat de feed-temperatuur opnieuw wordt gestuurd (°C)",
-          "forced_refresh_seconds": "Forceer een refresh uiterlijk elke (seconden)",
+          "forced_refresh_seconds": "Vangnet-refresh (seconden)",
           "debounce_seconds": "Ontdender omschakelsensor (seconden)",
           "cooling_active_value": "Sensorwaarde die \"koeling actief\" betekent",
           "suspend_sensor_entity_id": "Onderdruk-sensor (optioneel)",
           "suspend_active_value": "Sensorwaarde(n) die \"onderdrukken\" betekenen"
         },
         "data_description": {
+          "forced_refresh_seconds": "Normaal wordt de feed-temperatuur alleen gestuurd als die meer dan het minimum hierboven verandert, of als de TRV meldt dat hij de waarde kwijt is. Gebeurt dat allebei niet, dan wordt hij na deze tijd toch opnieuw gestuurd, voor het geval een TRV stilletjes op zijn eigen sensor terugvalt. Drie uur is 10800.",
           "suspend_sensor_entity_id": "Een willekeurige entity - een airco, een raam/deur-sensor, alles met een status die betekent dat iets anders deze kamer al verwarmt/koelt. Leeg laten om dit niet te gebruiken.",
           "suspend_active_value": "De status(sen) hierboven die betekenen dat Best TRV de TRV('s) in deze kamer moet uitzetten in plaats van tegen die andere bron in te werken. Kommagescheiden als het er meerdere zijn (bijvoorbeeld de eigen heat,cool,heat_cool,dry-standen van een climate-entity)."
         }

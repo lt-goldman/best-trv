@@ -193,6 +193,9 @@ class BestTRVConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """
 
     VERSION = 1
+    # 2: the feed refresh interval became a safety net (see
+    # __init__.async_migrate_entry).
+    MINOR_VERSION = 2
 
     def __init__(self) -> None:
         self._data: dict[str, Any] = {}

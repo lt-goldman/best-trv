@@ -7,6 +7,9 @@ See README.md for the mirrored-temperature approach and architecture.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 from homeassistant.components.frontend import add_extra_js_url
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
@@ -17,12 +20,16 @@ from .const import (
     CARD_FILENAME,
     CARD_URL,
     CONF_ENTRY_TYPE,
+    CONF_FORCED_REFRESH_SECONDS,
     CONF_SCHEDULE_TEMPLATE_ENTRY_ID,
     CONF_TEMPLATE_PARENT_ENTRY_ID,
     DEFAULT_ENTRY_TYPE,
+    DEFAULT_FORCED_REFRESH_SECONDS,
     DOMAIN,
+    LEGACY_FORCED_REFRESH_SECONDS,
     PLATFORMS_BY_ENTRY_TYPE,
 )
+from .controller import upgrade_legacy_refresh_setting
 
 
 def _platforms_for(entry: ConfigEntry) -> list[str]:
@@ -48,6 +55,33 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         ]
     )
     add_extra_js_url(hass, CARD_URL)
+    return True
+
+
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Move a stored 90-second feed refresh to the new safety-net default.
+
+    Version 1.2: the refresh interval became a slow safety net (the TRV is
+    sent the feed temperature when it changes or reports losing it), so the
+    old default of 90 seconds no longer makes sense. Only the minor version
+    changes, so going back to an older release keeps working.
+    """
+    if entry.version == 1 and entry.minor_version < 2:
+
+        def upgraded(settings: Mapping[str, Any]) -> dict[str, Any]:
+            return upgrade_legacy_refresh_setting(
+                settings,
+                key=CONF_FORCED_REFRESH_SECONDS,
+                legacy=LEGACY_FORCED_REFRESH_SECONDS,
+                current=DEFAULT_FORCED_REFRESH_SECONDS,
+            )
+
+        hass.config_entries.async_update_entry(
+            entry,
+            data=upgraded(entry.data),
+            options=upgraded(entry.options),
+            minor_version=2,
+        )
     return True
 
 

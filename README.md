@@ -135,7 +135,7 @@ added, install "Best TRV" from HACS like any other integration.
    entity per TRV.
 6. Afterwards, use the integration's **Configure** option (a menu: Tuning /
    Schedule) to adjust min/max/step per mode, the push threshold,
-   forced-refresh interval, changeover debounce and the optional
+   safety-net refresh interval, changeover debounce and the optional
    stand-down sensor, and to choose which schedule this room follows:
    **No schedule** or one of your shared schedules. Picking a schedule
    also switches it on - all without recreating the entry.
@@ -291,19 +291,34 @@ only that day. A deliberate v1 simplification, not a technical limit.
   answer, which used to look like a failure). If the TRV later reports
   something else (changed on the device, or reset after a reboot) the value
   is sent again, with the same backoff as a failure, and the backoff starts
-  over once the TRV agrees. The feed temperature is the exception: its
-  periodic refresh deliberately repeats the same value (see the forced
-  refresh interval under Tuning).
+  over once the TRV agrees.
+- **The feed temperature is sent when it changes, or when the TRV says it
+  lost it.** It used to be repeated every 90 seconds, which on a busy
+  Zigbee2MQTT network is hundreds of writes per hour per TRV for nothing.
+  Now it is sent when the value moves by the minimum change (default 0.15
+  degrees), and again when the TRV itself reports that it no longer holds
+  it: its `sensor` select says anything but `external`, or the temperature
+  it reports is not the one that was sent (it echoes the fed value, so a
+  fall-back to its own probe shows). The TRV is a sleepy battery device, so
+  this is only believed two minutes after a send, and a TRV that keeps not
+  taking the value is written to at most every five minutes. The `sensor`
+  select is only written when it needs to be, not on every push. Because
+  nobody has proven that the Aqara E1 reports a silent fall-back by
+  itself, a slow safety net sits underneath: after the **safety-net
+  refresh** interval under Tuning (default 3 hours) the value is sent again
+  and the select is re-asserted. Rooms that still had the old 90-second
+  default stored are moved to the new default once, on first start;
+  any other value you chose stays.
 - **A config-entry reload doesn't re-push an unchanged feed temperature.**
   Editing the schedule (from the card) or saving Tuning both go through
   `hass.config_entries.async_update_entry`, which tears the entity down
   and rebuilds it - within the same Home Assistant process, not a
-  restart. The min-delta/forced-refresh throttle's own memory of what
-  was last sent is recovered from `hass.data` across exactly that kind
-  of reload, so a rebuilt entity doesn't treat an unchanged value as
-  brand new and write it to a battery-powered TRV for no reason. A
-  genuine HA restart clears `hass.data` entirely, so a true cold start
-  still pushes immediately, same as always.
+  restart. The throttle's own memory of what was last sent is recovered
+  from `hass.data` across exactly that kind of reload, so a rebuilt
+  entity doesn't treat an unchanged value as brand new and write it to a
+  battery-powered TRV for no reason. A genuine HA restart clears
+  `hass.data` entirely, so a true cold start still pushes immediately,
+  same as always.
 
 ## Explicitly out of scope for this MVP
 

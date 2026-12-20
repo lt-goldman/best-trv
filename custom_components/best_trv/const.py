@@ -96,16 +96,34 @@ DEFAULT_COOL_MIN_TEMP = 15.0
 DEFAULT_COOL_MAX_TEMP = 27.0
 DEFAULT_COOL_STEP = 0.5
 
-# Push threshold and forced-refresh cadence for external_temperature_input.
-# No official Aqara/Z2M documentation gives an exact timeout, but a
-# real-world report exists (Z2M discussion #19357) of the device's `sensor`
-# select silently reverting from "external" to "internal" after several
-# days idle. 90s gives a wide safety margin under that days-scale failure,
-# and - more importantly - the adapter re-asserts the select on every push,
-# not just on a timer (see adapters/aqara_e1_z2m.py). Tune via the options
-# flow if the real installation shows different behaviour.
+# Push threshold and safety-net refresh for external_temperature_input.
+#
+# The feed temperature is sent when it changes by DEFAULT_MIN_DELTA, and
+# again as soon as the TRV itself reports that it lost the value (see
+# FEED_ECHO_* below). The refresh is only a safety net underneath that: no
+# official Aqara/Z2M documentation says whether the E1 reports a silent
+# fall-back to its own probe, and a real-world report exists (Z2M discussion
+# #19357) of the `sensor` select reverting from "external" to "internal"
+# after several days idle. Three hours stays far below that days-scale
+# failure while no longer flooding Zigbee2MQTT. Tune via the options flow.
 DEFAULT_MIN_DELTA = 0.15
-DEFAULT_FORCED_REFRESH_SECONDS = 90
+DEFAULT_FORCED_REFRESH_SECONDS = 10800
+# What the refresh was before it became a safety net (every 90 s). Entries
+# created back then still store it; the config-entry migration moves them to
+# the new default (see __init__.async_migrate_entry).
+LEGACY_FORCED_REFRESH_SECONDS = 90
+
+# How the control loop notices that a TRV lost the feed temperature it was
+# sent. The TRV echoes what it uses as `local_temperature` (the climate
+# entity's current_temperature) and reports which `sensor` it reads.
+#
+# SETTLE: a TRV is a sleepy battery device, so right after a push its report
+# is still the old one. Nothing is compared before this has passed, which
+# also paces repeated pushes to a TRV that never takes the value.
+# TOLERANCE: the TRV reports tenths; anything within this of what was sent
+# counts as the same value.
+FEED_ECHO_SETTLE_SECONDS = 120.0
+FEED_ECHO_TOLERANCE = 0.11
 DEFAULT_DEBOUNCE_SECONDS = 120
 DEFAULT_COOLING_ACTIVE_VALUE = "1"
 DEFAULT_SUSPEND_SENSOR = ""

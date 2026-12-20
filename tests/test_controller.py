@@ -16,6 +16,11 @@ sys.path.insert(
 from datetime import datetime as dt, time as time_of_day  # noqa: E402
 
 from controller import (  # noqa: E402
+    FEED_CHANGED,
+    FEED_FIRST,
+    FEED_REFRESH,
+    FEED_SENSOR_LOST,
+    FEED_VALUE_LOST,
     ChangeoverDebouncer,
     CommandQueue,
     HvacAction,
@@ -25,6 +30,8 @@ from controller import (  # noqa: E402
     SystemWaterMode,
     compute_sensor_feed_temperature,
     estimate_hvac_action,
+    feed_in_sync,
+    feed_push_reason,
     get_active_schedule_slot,
     parse_schedule_config,
     parse_time_string,
@@ -32,7 +39,7 @@ from controller import (  # noqa: E402
     round_to_step,
     schedule_choice_from_state,
     schedule_state_from_choice,
-    should_push_feed_temperature,
+    upgrade_legacy_refresh_setting,
 )
 
 
@@ -205,31 +212,145 @@ def test_changeover_debouncer_restarts_timer_on_a_different_pending_value():
     assert debouncer.update(SystemWaterMode.COOL, now=101) is SystemWaterMode.COOL
 
 
-# -- should_push_feed_temperature --------------------------------------------
+# -- feed_push_reason / feed_in_sync -----------------------------------------
+# A TRV is written to when the value changed, or when it reports that it lost
+# the value; a long refresh is only the safety net underneath. Defaults here:
+# 3 h refresh, 120 s for the TRV to answer, tenths tolerance.
+
+_FEED = dict(
+    min_delta=0.15,
+    forced_refresh_seconds=10800,
+    settle_seconds=120,
+    tolerance=0.11,
+)
 
 
-def test_should_push_first_value_always():
-    assert should_push_feed_temperature(
-        last_sent=None, new_value=20.0, min_delta=0.15, last_sent_at=None, forced_refresh_seconds=90, now=0
+def _reason(*, last_sent=20.0, new_value=20.0, last_sent_at=0, now=0, temp="same", external=True):
+    reported = last_sent if temp == "same" else temp
+    return feed_push_reason(
+        last_sent=last_sent,
+        new_value=new_value,
+        last_sent_at=last_sent_at,
+        reported_temperature=reported,
+        reported_sensor_external=external,
+        now=now,
+        **_FEED,
     )
 
 
-def test_should_not_push_small_change_before_refresh_window():
-    assert not should_push_feed_temperature(
-        last_sent=20.0, new_value=20.05, min_delta=0.15, last_sent_at=0, forced_refresh_seconds=90, now=10
+def test_feed_first_value_is_always_sent():
+    assert _reason(last_sent=None, last_sent_at=None) == FEED_FIRST
+
+
+def test_feed_small_change_is_not_sent():
+    assert _reason(new_value=20.05, now=10) is None
+
+
+def test_feed_change_past_min_delta_is_sent():
+    assert _reason(new_value=20.2, now=10) == FEED_CHANGED
+
+
+def test_feed_unchanged_value_is_not_sent_every_90_seconds_any_more():
+    # The old behaviour repeated it every 90 s; nothing at all until it is lost
+    # or the safety net is due.
+    for now in (90, 180, 600, 3600, 10799):
+        assert _reason(now=now) is None
+
+
+def test_feed_safety_net_refresh_after_three_hours():
+    assert _reason(now=10800) == FEED_REFRESH
+    assert _reason(now=10799) is None
+
+
+def test_feed_safety_net_uses_the_configured_interval():
+    reason = feed_push_reason(
+        last_sent=20.0,
+        new_value=20.0,
+        last_sent_at=0,
+        reported_temperature=20.0,
+        reported_sensor_external=True,
+        now=3600,
+        **{**_FEED, "forced_refresh_seconds": 3600},
+    )
+    assert reason == FEED_REFRESH
+
+
+def test_feed_resent_when_trv_reports_its_own_sensor():
+    assert _reason(now=130, external=False) == FEED_SENSOR_LOST
+
+
+def test_feed_resent_when_trv_reports_another_temperature():
+    # Fell back to its own probe without saying so: the temperature it
+    # reports is no longer what was sent.
+    assert _reason(now=130, temp=19.2) == FEED_VALUE_LOST
+
+
+def test_feed_reported_difference_within_rounding_is_not_a_loss():
+    assert _reason(now=130, temp=20.1) is None
+    assert _reason(now=130, temp=19.9) is None
+    assert _reason(now=130, temp=20.12) == FEED_VALUE_LOST
+
+
+def test_feed_loss_is_not_believed_before_the_trv_had_time_to_answer():
+    # Right after a send the TRV still reports the old value.
+    assert _reason(now=119, temp=19.2) is None
+    assert _reason(now=119, external=False) is None
+    assert _reason(now=120, temp=19.2) == FEED_VALUE_LOST
+
+
+def test_feed_unknown_report_is_never_a_loss():
+    assert _reason(now=130, temp=None, external=None) is None
+
+
+def test_feed_change_wins_over_loss():
+    assert _reason(now=130, new_value=21.0, temp=19.2, external=False) == FEED_CHANGED
+
+
+def test_feed_loss_wins_over_refresh():
+    assert _reason(now=20000, temp=19.2) == FEED_VALUE_LOST
+
+
+def test_feed_in_sync_only_when_trv_reports_the_value_sent():
+    ok = dict(last_sent=20.0, tolerance=0.11)
+    assert feed_in_sync(reported_temperature=20.0, reported_sensor_external=True, **ok)
+    assert feed_in_sync(reported_temperature=20.1, reported_sensor_external=None, **ok)
+    assert not feed_in_sync(reported_temperature=19.5, reported_sensor_external=True, **ok)
+    assert not feed_in_sync(reported_temperature=20.0, reported_sensor_external=False, **ok)
+    assert not feed_in_sync(reported_temperature=None, reported_sensor_external=True, **ok)
+    assert not feed_in_sync(
+        last_sent=None, reported_temperature=20.0, reported_sensor_external=True, tolerance=0.11
     )
 
 
-def test_should_push_on_change_past_min_delta():
-    assert should_push_feed_temperature(
-        last_sent=20.0, new_value=20.2, min_delta=0.15, last_sent_at=0, forced_refresh_seconds=90, now=10
+# -- upgrade_legacy_refresh_setting -------------------------------------------
+
+
+def test_legacy_refresh_default_moves_to_the_new_default():
+    upgraded = upgrade_legacy_refresh_setting(
+        {"forced_refresh_seconds": 90, "min_delta": 0.15},
+        key="forced_refresh_seconds",
+        legacy=90,
+        current=10800,
+    )
+    assert upgraded == {"forced_refresh_seconds": 10800, "min_delta": 0.15}
+
+
+def test_deliberate_refresh_choice_is_kept():
+    settings = {"forced_refresh_seconds": 600}
+    assert (
+        upgrade_legacy_refresh_setting(
+            settings, key="forced_refresh_seconds", legacy=90, current=10800
+        )
+        == settings
     )
 
 
-def test_should_push_on_forced_refresh_even_without_change():
-    assert should_push_feed_temperature(
-        last_sent=20.0, new_value=20.0, min_delta=0.15, last_sent_at=0, forced_refresh_seconds=90, now=91
+def test_settings_without_the_key_are_left_alone_and_not_mutated():
+    settings = {"entry_type": "template"}
+    upgraded = upgrade_legacy_refresh_setting(
+        settings, key="forced_refresh_seconds", legacy=90, current=10800
     )
+    assert upgraded == settings and upgraded is not settings
 
 
 # -- get_active_schedule_slot -------------------------------------------------

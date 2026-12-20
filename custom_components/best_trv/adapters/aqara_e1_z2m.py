@@ -20,13 +20,15 @@ No official documentation gives an exact timeout for the on-device
 fallback to the internal sensor, but it is a confirmed real-world failure
 mode: at least one user reported (Z2M discussion #19357/blueprint thread)
 their unit silently reverted `sensor` from `external` to `internal` after
-several days with no interaction. The community mitigation that is
-actually reported to work is not a fixed refresh cadence on the *number*
-value, but re-asserting the `select` state on every push - which is what
-`async_push_feed_temperature` does below, in addition to the periodic
-forced-refresh in climate.py. Separately, writes to
-external_temperature_input are known to intermittently fail with a
-"Value not found" zigbee-herdsman-converters error until the device is
+several days with no interaction. Whether the E1 reports such a revert by
+itself is not proven, so the control loop watches the TRV's own report
+(`reported_sensor_external`, `reported_feed_temperature`) and sends again
+as soon as that disagrees with what was sent, and keeps a slow safety-net
+refresh underneath (climate.py). `async_push_feed_temperature` therefore
+writes the `sensor` select only when the TRV does not report `external`
+already (or when asked to re-assert it), not on every push. Separately,
+writes to external_temperature_input are known to intermittently fail with
+a "Value not found" zigbee-herdsman-converters error until the device is
 re-paired (Z2M issue #21397).
 
 None of the three command methods below ever raise: each swallows and
@@ -130,10 +132,35 @@ class AqaraE1Z2MAdapter:
             return False
         return None
 
-    async def async_ensure_external_sensor_selected(self) -> None:
-        """Make sure the TRV is reading `sensor: external`, not its own probe."""
+    @property
+    def reported_feed_temperature(self) -> float | None:
+        # The TRV's own `local_temperature`, which Zigbee2MQTT exposes as the
+        # climate entity's current temperature. With `sensor: external` it is
+        # the value we fed it, echoed back in tenths.
+        state = self._hass.states.get(self.climate_entity_id)
+        if state is None:
+            return None
+        try:
+            return float(state.attributes.get("current_temperature"))
+        except (TypeError, ValueError):
+            return None
+
+    @property
+    def reported_sensor_external(self) -> bool | None:
         state = self._hass.states.get(self._select_entity_id)
-        if state is not None and state.state == _EXTERNAL_SENSOR_OPTION:
+        if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            return None
+        return state.state == _EXTERNAL_SENSOR_OPTION
+
+    async def async_ensure_external_sensor_selected(self, *, force: bool = False) -> None:
+        """Make sure the TRV is reading `sensor: external`, not its own probe.
+
+        Writes only when the select does not already say `external`, unless
+        `force` (the select may show a stale `external` on a TRV that fell
+        back without saying so).
+        """
+        state = self._hass.states.get(self._select_entity_id)
+        if not force and state is not None and state.state == _EXTERNAL_SENSOR_OPTION:
             return
         try:
             await self._hass.services.async_call(
@@ -196,13 +223,12 @@ class AqaraE1Z2MAdapter:
             return False
         return True
 
-    async def async_push_feed_temperature(self, temperature: float) -> bool:
-        # Re-assert `sensor: external` on every push rather than only once
-        # at startup - the community-observed failure mode is this select
-        # silently reverting to `internal` after days of otherwise-normal
-        # operation (see module docstring). This is a cheap no-op read plus,
-        # only when actually needed, one extra service call.
-        await self.async_ensure_external_sensor_selected()
+    async def async_push_feed_temperature(
+        self, temperature: float, *, reassert_sensor: bool = False
+    ) -> bool:
+        # Only touches the select when the TRV does not already report
+        # `external` (or on request): one number write per push, not two.
+        await self.async_ensure_external_sensor_selected(force=reassert_sensor)
 
         # climate.py already rounds to feed_temperature_step before deciding
         # whether to push at all; this round() is just float-artifact

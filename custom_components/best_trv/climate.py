@@ -65,6 +65,8 @@ from .const import (
     DEFAULT_SUSPEND_ACTIVE_VALUE,
     DEFAULT_SUSPEND_SENSOR,
     DOMAIN,
+    FEED_ECHO_SETTLE_SECONDS,
+    FEED_ECHO_TOLERANCE,
     MAX_SCHEDULE_SLOTS_PER_DAY,
     SCHEDULE_SOURCE_TEMPLATE,
     SETPOINT_SYNC_TOLERANCE,
@@ -72,6 +74,9 @@ from .const import (
 )
 from .controller import (
     DAY_KEYS,
+    FEED_REFRESH,
+    FEED_SENSOR_LOST,
+    FEED_VALUE_LOST,
     ChangeoverDebouncer,
     CommandQueue,
     HvacAction,
@@ -79,11 +84,12 @@ from .controller import (
     SystemWaterMode,
     compute_sensor_feed_temperature,
     estimate_hvac_action,
+    feed_in_sync,
+    feed_push_reason,
     get_active_schedule_slot,
     parse_schedule_config,
     resolve_effective_schedule_raw,
     round_to_step,
-    should_push_feed_temperature,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -239,17 +245,17 @@ class BestTRV(ClimateEntity, RestoreEntity):
         self._last_applied_schedule_slot: tuple[str, ScheduleSlot] | None = None
 
         self._changeover = ChangeoverDebouncer(debounce_seconds=self._debounce_seconds)
-        # climate_entity_id -> (last value sent, monotonic timestamp) - the
-        # min-delta/forced-refresh throttle for feed-temperature pushes.
+        # climate_entity_id -> (last value sent that went through, monotonic
+        # timestamp) - what feed_push_reason compares against.
         #
         # Recovered from hass.data rather than always starting empty: a
         # config-entry reload (triggered by a schedule-card edit, or a
         # Tuning save) tears this whole object down and rebuilds it from
         # scratch within the SAME running Home Assistant process - without
         # this, the fresh instance has no memory of what was already sent
-        # moments ago, so should_push_feed_temperature's "always push the
-        # first value" rule fires every single time, pushing an unchanged
-        # setpoint to a battery-powered TRV for no reason. A genuine HA
+        # moments ago, so the "nothing sent yet" rule fires every single
+        # time, pushing an unchanged setpoint to a battery-powered TRV for
+        # no reason. A genuine HA
         # restart clears hass.data entirely, so a true cold start still
         # gets its normal fresh, immediate push - only a same-process
         # reload benefits from this.
@@ -323,9 +329,9 @@ class BestTRV(ClimateEntity, RestoreEntity):
         # temperature regardless of what _last_sent (just recovered above,
         # from hass.data, if this is a same-process reload rather than a
         # true cold start) already knows - defeating the whole point of
-        # recovering it. should_push_feed_temperature's own "always push
-        # the first value" rule (last_sent is None) still covers a genuine
-        # cold start correctly without needing an explicit override here.
+        # recovering it. The "nothing sent yet" rule (last_sent is None)
+        # still covers a genuine cold start correctly without needing an
+        # explicit override here.
         await self._async_update_control(force=False)
 
     async def async_will_remove_from_hass(self) -> None:
@@ -774,14 +780,16 @@ class BestTRV(ClimateEntity, RestoreEntity):
 
             min_bound, max_bound = adapter.feed_temperature_bounds
             step = adapter.feed_temperature_step
+            min_delta = self._min_delta
 
             if degraded or nominal_feed is None:
                 # Fail open: this installation is heat-pump fed, so on any
                 # stale/unreliable input we ask for the widest-open valve
-                # rather than risk starving the pump of flow. Bypasses the
-                # min-delta throttle - going degraded is safety-relevant.
+                # rather than risk starving the pump of flow. Any difference
+                # from what the TRV last got counts - going degraded is
+                # safety-relevant - but it is sent once, not every tick.
                 feed_value = min_bound
-                should_push = True
+                min_delta = 1e-6
             else:
                 feed_value = compute_sensor_feed_temperature(
                     mode=confirmed_mode,
@@ -800,31 +808,64 @@ class BestTRV(ClimateEntity, RestoreEntity):
                 # What the attribute (and the hvac_action estimate) report is
                 # what the TRV actually receives, not the pre-rounding value.
                 self._last_feed_temperature = feed_value
-                last_sent, last_sent_at = self._last_sent.get(climate_entity_id, (None, None))
-                should_push = force or should_push_feed_temperature(
-                    last_sent=last_sent,
-                    new_value=feed_value,
-                    min_delta=self._min_delta,
-                    last_sent_at=last_sent_at,
-                    forced_refresh_seconds=self._forced_refresh_seconds,
-                )
 
-            if should_push:
-                # `should_push_feed_temperature` decides "is this a moment
-                # to try" (magnitude of change / forced refresh); the
-                # CommandQueue decides "did the last attempt at this exact
-                # value already fail, and if so has its backoff elapsed" -
-                # composing both means a failing push doesn't get hammered
-                # every tick, but also doesn't just silently stop retrying.
-                key = (climate_entity_id, "feed_temperature")
-                # force: should_push above already decided this is a moment
-                # to send (a real change, or the periodic refresh that keeps
-                # the TRV on its external sensor), so a repeat of the last
-                # value is wanted here, unlike for setpoint/enabled.
-                if self._command_queue.should_attempt(key, feed_value, force=True):
-                    self._command_queue.mark_attempted(key)
-                    if await adapter.async_push_feed_temperature(feed_value):
-                        self._command_queue.mark_succeeded(key)
+            # The TRV is only written to when there is a reason: the value
+            # changed, the TRV itself reports that it lost it (it reads its
+            # own probe, or reports a temperature other than the one sent),
+            # or - as a slow safety net - a long time has passed. See
+            # controller.feed_push_reason.
+            last_sent, last_sent_at = self._last_sent.get(climate_entity_id, (None, None))
+            reported_temperature = adapter.reported_feed_temperature
+            reported_sensor_external = adapter.reported_sensor_external
+            reason = feed_push_reason(
+                last_sent=last_sent,
+                new_value=feed_value,
+                min_delta=min_delta,
+                last_sent_at=last_sent_at,
+                forced_refresh_seconds=self._forced_refresh_seconds,
+                reported_temperature=reported_temperature,
+                reported_sensor_external=reported_sensor_external,
+                settle_seconds=FEED_ECHO_SETTLE_SECONDS,
+                tolerance=FEED_ECHO_TOLERANCE,
+            )
+
+            key = (climate_entity_id, "feed_temperature")
+            if reason is None and not force:
+                if feed_in_sync(
+                    last_sent=last_sent,
+                    reported_temperature=reported_temperature,
+                    reported_sensor_external=reported_sensor_external,
+                    tolerance=FEED_ECHO_TOLERANCE,
+                ):
+                    # The TRV holds what it was sent: any pacing built up
+                    # while it did not starts over.
+                    self._command_queue.mark_applied(key, last_sent)
+                continue
+
+            # `feed_push_reason` decides "is this a moment to send"; the
+            # CommandQueue decides "did the last attempt at this exact value
+            # fail, and if so has its backoff elapsed" - composing both
+            # means a failing push doesn't get hammered every tick, but
+            # also doesn't just silently stop retrying. A change, the first
+            # value, the safety-net refresh and an explicit `force` repeat
+            # the value unpaced (`force`); the TRV losing it is paced by the
+            # same backoff as a failure (`drifted`), so a TRV that keeps not
+            # taking the value is not written to every few minutes forever.
+            lost = reason in (FEED_SENSOR_LOST, FEED_VALUE_LOST)
+            if self._command_queue.should_attempt(key, feed_value, force=not lost, drifted=lost):
+                self._command_queue.mark_attempted(key)
+                # Re-assert `sensor: external` when the TRV reports a wrong
+                # temperature or after the long refresh: a fall-back the
+                # select does not show is exactly what those two catch. A
+                # select that shows another sensor is fixed by the push
+                # itself.
+                if await adapter.async_push_feed_temperature(
+                    feed_value, reassert_sensor=reason in (FEED_VALUE_LOST, FEED_REFRESH)
+                ):
+                    self._command_queue.mark_succeeded(key)
+                    # Only a send that went through counts as "last sent":
+                    # a failed one is retried by the queue's backoff, not
+                    # postponed until the next safety-net refresh.
                     self._last_sent[climate_entity_id] = (feed_value, time.monotonic())
 
         self.async_write_ha_state()

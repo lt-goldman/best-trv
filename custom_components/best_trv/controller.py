@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, time as time_of_day, timedelta
 from enum import Enum
-from typing import Any, Collection, Hashable
+from typing import Any, Collection, Hashable, Mapping
 
 # Monday=0 .. Sunday=6, matching `date.weekday()` - this order is load-bearing
 # for the lookback in get_active_schedule_slot, not just a display choice.
@@ -310,33 +310,105 @@ def schedule_state_from_choice(choice: str) -> tuple[bool, str | None]:
     return True, choice
 
 
-def should_push_feed_temperature(
+def upgrade_legacy_refresh_setting(
+    settings: Mapping[str, Any], *, key: str, legacy: float, current: float
+) -> dict[str, Any]:
+    """Copy of `settings` with a stored `legacy` refresh interval moved to `current`.
+
+    The feed refresh used to be sent every 90 seconds by default and is now a
+    slow safety net. Entries created back then still store the old default,
+    and would keep flooding the TRV with it. Any other stored value is a
+    deliberate choice and stays. Settings without the key (a schedule entry)
+    come back unchanged.
+    """
+    upgraded = dict(settings)
+    if upgraded.get(key) == legacy:
+        upgraded[key] = current
+    return upgraded
+
+
+# Why a feed temperature is (re)sent. The reason matters to the caller: all
+# of them send the value, but only FEED_VALUE_LOST and FEED_REFRESH also
+# re-assert the `sensor: external` choice on the TRV (a lost sensor choice is
+# already visible in the select's own state, a lost value is not).
+FEED_FIRST = "first"
+FEED_CHANGED = "changed"
+FEED_SENSOR_LOST = "sensor_lost"
+FEED_VALUE_LOST = "value_lost"
+FEED_REFRESH = "refresh"
+
+
+def feed_push_reason(
     *,
     last_sent: float | None,
     new_value: float,
     min_delta: float,
     last_sent_at: float | None,
     forced_refresh_seconds: float,
+    reported_temperature: float | None,
+    reported_sensor_external: bool | None,
+    settle_seconds: float,
+    tolerance: float,
     now: float | None = None,
-) -> bool:
-    """Decide whether a new external-temperature-input write is worth it.
+) -> str | None:
+    """Say why the feed temperature should be sent now, or None if it should not.
 
-    Always pushes the first value. After that, pushes on a change past
-    `min_delta`, or once `forced_refresh_seconds` has elapsed since the
-    last write - the forced refresh guards against any undocumented
-    on-device fallback to the internal sensor if the external value goes
-    stale (no official confirmation either way was found for the Aqara E1;
-    see project notes).
+    In order of precedence:
+
+    - `FEED_FIRST`: nothing was sent yet.
+    - `FEED_CHANGED`: the value moved by at least `min_delta` since the last
+      one that went through.
+    - `FEED_SENSOR_LOST` / `FEED_VALUE_LOST`: the TRV itself says it lost the
+      value - it reports reading its own probe instead of the external
+      input, or its reported temperature is not what was sent. The TRV is a
+      sleepy battery device and answers late, so this is only believed once
+      `settle_seconds` have passed since the last send.
+    - `FEED_REFRESH`: `forced_refresh_seconds` have passed without any of the
+      above. A safety net only, for a TRV that falls back silently without
+      reporting it.
+
+    `reported_*` are what the TRV reports (None = it does not say, which
+    never counts as a loss). `last_sent_at` is the time of the last send that
+    went through.
     """
     now = time.monotonic() if now is None else now
 
     if last_sent is None:
-        return True
+        return FEED_FIRST
     if abs(new_value - last_sent) >= min_delta:
-        return True
-    if last_sent_at is not None and (now - last_sent_at) >= forced_refresh_seconds:
-        return True
-    return False
+        return FEED_CHANGED
+
+    if last_sent_at is None:
+        return None
+    since = now - last_sent_at
+    if since >= settle_seconds:
+        if reported_sensor_external is False:
+            return FEED_SENSOR_LOST
+        if reported_temperature is not None and abs(reported_temperature - last_sent) > tolerance:
+            return FEED_VALUE_LOST
+    if since >= forced_refresh_seconds:
+        return FEED_REFRESH
+    return None
+
+
+def feed_in_sync(
+    *,
+    last_sent: float | None,
+    reported_temperature: float | None,
+    reported_sensor_external: bool | None,
+    tolerance: float,
+) -> bool:
+    """Whether the TRV positively reports holding the feed temperature sent.
+
+    True only when it reports a temperature matching `last_sent` and does not
+    report reading its own probe. A TRV that reports nothing is not "in
+    sync": there is nothing to reset any pacing against.
+    """
+    if last_sent is None or reported_temperature is None:
+        return False
+    if reported_sensor_external is False:
+        return False
+    return abs(reported_temperature - last_sent) <= tolerance
 
 
 @dataclass

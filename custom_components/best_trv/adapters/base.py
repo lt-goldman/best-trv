@@ -50,6 +50,25 @@ class TRVAdapter(ABC):
         """Whether the TRV itself currently reports being on, or None if unknown."""
         return None
 
+    @property
+    def reported_feed_temperature(self) -> float | None:
+        """The temperature the TRV itself reports it is regulating on, or None.
+
+        For a TRV fed through an external-temperature input this is the value
+        it echoes back, so the caller can see that it holds what was sent (or
+        lost it). None means "cannot tell", which is never taken as a loss.
+        """
+        return None
+
+    @property
+    def reported_sensor_external(self) -> bool | None:
+        """Whether the TRV reports reading the fed temperature, not its own probe.
+
+        False means it fell back to its own sensor. None means it does not
+        say (or the state is unknown), which is never taken as a loss.
+        """
+        return None
+
     @abstractmethod
     async def async_set_enabled(self, enabled: bool) -> bool:
         """Turn the TRV's own control loop on/off.
@@ -80,8 +99,15 @@ class TRVAdapter(ABC):
         """
 
     @abstractmethod
-    async def async_push_feed_temperature(self, temperature: float) -> bool:
+    async def async_push_feed_temperature(
+        self, temperature: float, *, reassert_sensor: bool = False
+    ) -> bool:
         """Send the (real or mirrored) temperature this TRV should see.
+
+        The TRV is also made to read the fed temperature rather than its own
+        probe when it does not report that it already does; `reassert_sensor`
+        does so even when it does (for a TRV that may have fallen back
+        without reporting it).
 
         Returns True/False as `async_set_enabled` does.
         """
